@@ -1,0 +1,10 @@
+Equipo de referencia usado para las metricas del informe
+
+CPU: Apple M5 Max
+Nucleos fisicos indicados para la practica: 18
+Memoria: 48 GB de memoria unificada
+Procesos MPI ensayados: 1, 2, 4 y 8
+Compilador previsto: mpic++ -O3 -std=c++17
+Ejecutor MPI previsto: mpirun
+
+Nota: el script scripts/system_info.sh permite regenerar automaticamente este fichero en el equipo donde se repitan las pruebas.

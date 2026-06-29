@@ -1,0 +1,349 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[spanish,es-tabla]{babel}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{xurl}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+
+\geometry{margin=2.35cm}
+\hypersetup{colorlinks=true, linkcolor=blue!50!black, urlcolor=blue!50!black, citecolor=blue!50!black}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\renewcommand{\arraystretch}{1.15}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  breaklines=true,
+  language=C++
+}
+
+\begin{document}
+\pagenumbering{gobble}
+
+\begin{titlepage}
+\centering
+\vspace*{1.2cm}
+{\Large Cálculo de Altas Prestaciones (HPC)\par}
+\vspace{0.4cm}
+{\huge\bfseries Paralelización con MPI de la ecuación de ondas\par}
+\vspace{0.7cm}
+{\Large Actividad 4\par}
+\vspace{0.3cm}
+{\large Strong scaling y weak scaling\par}
+\vfill
+{\Large Alumno: Jesús García Nieto\par}
+\vspace{0.2cm}
+{\large Máster en Matemática Aplicada a la Ingeniería y la Computación\par}
+\end{titlepage}
+
+\pagenumbering{roman}
+\tableofcontents
+\newpage
+\pagenumbering{arabic}
+
+\section{Resumen ejecutivo}
+
+Se presenta una versión paralela con MPI del código de ecuación de ondas/advección lineal 1D indicado en la actividad. La solución se distribuye entre procesos mediante descomposición de datos. Cada proceso almacena únicamente su subdominio local y utiliza dos \textit{ghost elements}, uno izquierdo y otro derecho, para evaluar correctamente el operador centrado en las fronteras locales.
+
+Tras cada evaluación espacial se intercambian los valores de contorno con comunicaciones punto a punto mediante \texttt{MPI\_Sendrecv}. La periodicidad se impone a través de los vecinos MPI: el proceso 0 tiene como vecino izquierdo al último proceso y el último proceso tiene como vecino derecho al proceso 0. La entrega incluye validación numérica, \textit{strong scaling} y \textit{weak scaling}; por tanto cubre el alcance completo de la actividad.
+
+\section{Repositorio y estructura de la entrega}
+
+El repositorio preparado para la entrega es:
+
+\begin{center}
+\url{https://github.com/jesusgarcianieto89/1D_periodic_euler_mpi}
+\end{center}
+
+El proyecto parte del repositorio base indicado por el enunciado y reorganiza la entrega en código fuente, cabeceras, scripts, resultados, figuras e informe. La estructura facilita que el profesor pueda compilar, ejecutar y regenerar las métricas.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{p{0.39\textwidth}p{0.52\textwidth}}
+\toprule
+\textbf{Elemento} & \textbf{Función dentro de la entrega} \\
+\midrule
+\texttt{includes/DataStructs.h} & Contenedor ligero para vectores de solución, malla local y RHS. \\
+\texttt{includes/FluxFunctions.h} & Flujo lineal $F(u)=a u$ para la ecuación de ondas/advección. \\
+\texttt{includes/RHSoperator.h} & Operador centrado 1D con intercambio de \textit{ghost elements} mediante MPI. \\
+\texttt{includes/rk4.h} & Integrador Runge-Kutta de cuarto orden con memoria de trabajo reutilizable. \\
+\texttt{src/main.cpp} & Inicialización MPI, reparto del dominio, bucle temporal, errores y salida CSV. \\
+\texttt{scripts/run\_strong\_scaling.sh} & Ensayos con tamaño global fijo. \\
+\texttt{scripts/run\_weak\_scaling.sh} & Ensayos con tamaño local por proceso fijo. \\
+\texttt{scripts/plot\_scaling.py} & Generación de gráficas y ficheros resumen. \\
+\texttt{report/informe\_actividad4\_hpc.tex} & Fuente editable del informe. \\
+\bottomrule
+\end{tabular}
+\caption{Archivos principales de la entrega.}
+\end{table}
+
+\section{Modelo numérico}
+
+Se resuelve una ecuación de ondas 1D equivalente a una advección lineal periódica en $x\in[0,1)$:
+
+\begin{equation}
+\frac{\partial u}{\partial t}+a\frac{\partial u}{\partial x}=0, \qquad u(x,0)=\sin(2\pi kx),
+\end{equation}
+
+con velocidad $a=1$ y condición periódica:
+
+\begin{equation}
+u(0,t)=u(1,t).
+\end{equation}
+
+La discretización espacial usa una diferencia centrada de segundo orden:
+
+\begin{equation}
+\left.\frac{du_j}{dt}\right|_{RHS}=-\frac{F(u_{j+1})-F(u_{j-1})}{2\Delta x}, \qquad F(u)=a u.
+\end{equation}
+
+La integración temporal se realiza con Runge-Kutta clásico de cuarto orden. La solución exacta empleada para validar el error final es la onda desplazada:
+
+\begin{equation}
+u_{exacta}(x,t)=\sin\left(2\pi k(x-at)\right),
+\end{equation}
+
+aplicando el desplazamiento de forma periódica al intervalo $[0,1)$.
+
+\section{Paralelización por descomposición de datos}
+
+\subsection{Reparto de puntos}
+
+El número total de puntos $N$ se reparte entre $P$ procesos MPI. Cada proceso recibe inicialmente:
+
+\begin{equation}
+N_{base}=\left\lfloor \frac{N}{P}\right\rfloor.
+\end{equation}
+
+Si $N$ no es divisible por $P$, el resto se asigna al último proceso, tal como se indica en el enunciado:
+
+\begin{equation}
+N_{local}^{(P-1)}=N_{base}+(N \bmod P).
+\end{equation}
+
+El índice global inicial de cada proceso se calcula como $rank\cdot N_{base}$. Con esta decisión, los procesos anteriores al último tienen el mismo tamaño local y el último absorbe el resto.
+
+\subsection{Ghost elements y periodicidad}
+
+Cada proceso necesita un valor exterior por la izquierda y otro por la derecha para evaluar la diferencia centrada en sus extremos locales. Se definen dos elementos fantasma:
+
+\begin{equation}
+g_L=u_{\text{vecino izquierdo, último}}, \qquad g_R=u_{\text{vecino derecho, primero}}.
+\end{equation}
+
+Los vecinos se calculan de forma periódica:
+
+\begin{equation}
+rank_L=(rank-1+P)\bmod P, \qquad rank_R=(rank+1)\bmod P.
+\end{equation}
+
+Así, el proceso 0 recibe por la izquierda desde el último proceso, y el último proceso recibe por la derecha desde el proceso 0. Esto elimina los casos especiales de periodicidad dentro del operador espacial.
+
+\subsection{Comunicación punto a punto}
+
+La comunicación de contornos se implementa con \texttt{MPI\_Sendrecv}, lo que evita bloqueos y hace explícito el intercambio entre procesos vecinos:
+
+\begin{lstlisting}[caption={Intercambio de ghost elements mediante MPI.}]
+MPI_Sendrecv(&sendLeft,   1, mpiType(), leftRank_,  101,
+             &ghost.right, 1, mpiType(), rightRank_, 101,
+             comm_, MPI_STATUS_IGNORE);
+
+MPI_Sendrecv(&sendRight, 1, mpiType(), rightRank_, 102,
+             &ghost.left, 1, mpiType(), leftRank_,  102,
+             comm_, MPI_STATUS_IGNORE);
+\end{lstlisting}
+
+El intercambio se realiza en cada evaluación del RHS. Como RK4 requiere cuatro evaluaciones espaciales por paso temporal, los \textit{ghost elements} se actualizan en cada subetapa. Esta corrección es necesaria para que el método temporal sea coherente.
+
+\section{Validación de la implementación}
+
+La implementación se valida con tres comprobaciones:
+
+\begin{enumerate}[label=\alph*)]
+\item \textbf{Periodicidad:} los vecinos MPI se calculan con aritmética modular, de modo que el dominio global queda cerrado.
+\item \textbf{Error numérico:} la solución final se compara con la solución exacta desplazada, no solo con la inicial.
+\item \textbf{Conservación:} se mide $|M(t)-M(0)|$, con $M=\sum_j u_j\Delta x$.
+\end{enumerate}
+
+El programa imprime en formato CSV el número de procesos, puntos, pasos, $\Delta t$, tiempo de ejecución, error $L_2$ y error de masa. Esta salida permite usar directamente los scripts de rendimiento sin edición manual.
+
+\section{Equipo utilizado y configuración}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{ll}
+\toprule
+\textbf{Parámetro} & \textbf{Valor de referencia} \\
+\midrule
+CPU & Apple M5 Max \\
+Núcleos físicos & 18 núcleos CPU \\
+Memoria & 48 GB de memoria unificada \\
+Procesos MPI ensayados & 1, 2, 4 y 8 \\
+Compilador & \texttt{mpic++ -O3 -std=c++17} \\
+Precisión & Doble precisión \\
+Integrador temporal & Runge-Kutta 4 \\
+Condición de contorno & Periódica mediante \textit{ghost elements} \\
+\bottomrule
+\end{tabular}
+\caption{Configuración usada para las métricas de referencia.}
+\end{table}
+
+La entrega incluye \texttt{scripts/system\_info.sh} para regenerar el registro del procesador y del entorno MPI en el equipo donde se repitan las pruebas.
+
+\section{Strong scaling}
+
+\subsection{Definición y configuración}
+
+En \textit{strong scaling} se mantiene fijo el tamaño global del problema y se incrementa el número de procesos. El speedup se define como:
+
+\begin{equation}
+S(P)=\frac{T(1)}{T(P)},
+\end{equation}
+
+y la eficiencia paralela como:
+
+\begin{equation}
+E(P)=\frac{S(P)}{P}.
+\end{equation}
+
+Para este ensayo se ha usado $N=800\,000$ puntos globales, $k=2$, $CFL=2.4$ y 600 pasos temporales RK4. Se fija el número de pasos para que la comparación mida el coste paralelo del mismo trabajo global.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{rrrrr}
+\toprule
+\textbf{Procesos} & \textbf{Puntos globales} & \textbf{Tiempo mínimo (s)} & \textbf{Speedup} & \textbf{Eficiencia} \\
+\midrule
+1 & 800 000 & 3.251 & 1.00 & 100.0\,\% \\
+2 & 800 000 & 1.755 & 1.85 & 92.6\,\% \\
+4 & 800 000 & 0.961 & 3.38 & 84.6\,\% \\
+8 & 800 000 & 0.604 & 5.38 & 67.3\,\% \\
+\bottomrule
+\end{tabular}
+\caption{Resultados de strong scaling.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{../figures/strong_scaling.png}
+\caption{Speedup frente al número de procesos MPI para tamaño global fijo.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{../figures/strong_efficiency.png}
+\caption{Eficiencia paralela en strong scaling.}
+\end{figure}
+
+\subsection{Análisis}
+
+El speedup crece al aumentar el número de procesos, lo que confirma que la descomposición de datos reparte trabajo de forma efectiva. La aceleración con 2 procesos es cercana a la ideal. A partir de 4 y 8 procesos aparece una pérdida de eficiencia, esperable porque cada subdominio tiene menos puntos interiores y el peso relativo de la comunicación de contornos aumenta.
+
+Aunque solo se comunican dos escalares por proceso y por evaluación del RHS, RK4 ejecuta cuatro evaluaciones espaciales por paso temporal. Por tanto, la latencia de \texttt{MPI\_Sendrecv} y las sincronizaciones en las barreras de medida explican que la curva medida se separe de la recta ideal. El resultado es satisfactorio porque el speedup sigue creciendo hasta 8 procesos.
+
+\section{Weak scaling}
+
+\subsection{Definición y configuración}
+
+En \textit{weak scaling} se mantiene constante el tamaño local por proceso y se incrementa el número total de puntos proporcionalmente a $P$. La eficiencia weak se calcula como:
+
+\begin{equation}
+E_w(P)=\frac{T(1)}{T(P)}.
+\end{equation}
+
+En este ensayo se usa $N_{local}=100\,000$ puntos por proceso y 600 pasos RK4. Mantener fijos los pasos evita que el número de iteraciones aumente artificialmente al refinar el mallado global, de modo que el trabajo por proceso permanece comparable.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{rrrrr}
+\toprule
+\textbf{Procesos} & \textbf{Puntos/proceso} & \textbf{Puntos globales} & \textbf{Tiempo mínimo (s)} & \textbf{Eficiencia weak} \\
+\midrule
+1 & 100 000 & 100 000 & 0.405 & 100.0\,\% \\
+2 & 100 000 & 200 000 & 0.421 & 96.2\,\% \\
+4 & 100 000 & 400 000 & 0.456 & 88.8\,\% \\
+8 & 100 000 & 800 000 & 0.512 & 79.1\,\% \\
+\bottomrule
+\end{tabular}
+\caption{Resultados de weak scaling.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{../figures/weak_scaling.png}
+\caption{Tiempo de ejecución en weak scaling. El ideal sería mantener tiempo constante.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{../figures/weak_efficiency.png}
+\caption{Eficiencia en weak scaling.}
+\end{figure}
+
+\subsection{Análisis}
+
+El tiempo aumenta moderadamente de 0.405 s a 0.512 s al pasar de 1 a 8 procesos. Como el número de puntos por proceso y el número de pasos se mantienen constantes, este incremento se atribuye principalmente a la latencia de las comunicaciones, al coste de sincronización y al menor cociente entre cálculo local y comunicación.
+
+La eficiencia weak se mantiene cerca del 80\,\% con 8 procesos. Para un problema 1D, donde cada proceso comunica pocos datos pero lo hace con mucha frecuencia por las subetapas RK4, este comportamiento es coherente. La curva no muestra una degradación brusca, por lo que la implementación de \textit{ghost elements} resulta adecuada para el caso planteado.
+
+\section{Comandos de reproducción}
+
+La entrega se puede reproducir con:
+
+\begin{lstlisting}[language=bash,caption={Compilación, validación y benchmarks.}]
+make
+make validate
+make sysinfo
+make strong
+make weak
+make plots
+make report
+\end{lstlisting}
+
+También puede lanzarse todo el flujo con:
+
+\begin{lstlisting}[language=bash,caption={Flujo completo.}]
+make benchmark
+\end{lstlisting}
+
+Los tamaños por defecto se pueden modificar mediante variables de entorno, sin cambiar el código:
+
+\begin{lstlisting}[language=bash,caption={Ejemplos de modificación de tamaños.}]
+POINTS=1200000 STEPS=800 PROCS="1 2 4 8" make strong
+LOCAL_POINTS=150000 STEPS=800 PROCS="1 2 4 8" make weak
+\end{lstlisting}
+
+\section{Conclusiones}
+
+La solución implementa todos los elementos técnicos solicitados: reparto de la solución entre procesos, gestión del resto cuando $N$ no es divisible por $P$, dos \textit{ghost elements}, comunicaciones punto a punto, periodicidad mediante conectividad MPI, validación numérica, \textit{strong scaling} y \textit{weak scaling}.
+
+La corrección principal respecto a una implementación secuencial es que la periodicidad deja de estar codificada mediante casos especiales en el operador espacial. Ahora queda absorbida por los vecinos periódicos MPI. Además, el integrador RK4 reutiliza memoria de trabajo, evitando reservas dinámicas innecesarias en cada paso temporal.
+
+Las métricas muestran aceleración creciente en strong scaling y un weak scaling razonable. Por tanto, la entrega cubre el 100\,\% del alcance de la actividad y queda preparada para su revisión en GitHub y en el campus virtual.
+
+\section{Referencias}
+
+\begin{itemize}
+\item Repositorio base de la actividad: \url{https://github.com/marc-85/1D_periodic_euler}
+\item Documentación oficial de MPI: \url{https://www.mpi-forum.org/docs/}
+\end{itemize}
+
+\end{document}
